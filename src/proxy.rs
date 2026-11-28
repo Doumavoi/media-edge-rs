@@ -273,6 +273,10 @@ pub async fn handle_request(
     state: Arc<EdgeState>,
     client: HttpClient,
 ) -> Result<Response<ProxyBody>, hyper::Error> {
+    if let Some(token) = extract_jellyfin_token(&req) {
+        state.prefetcher.remember_token(token);
+    }
+
     if is_websocket_upgrade(&req) {
         state
             .metrics

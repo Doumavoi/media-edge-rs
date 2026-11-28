@@ -55,6 +55,8 @@ pub struct Prefetcher {
     tail_bytes: u64,
     metrics: Arc<EdgeMetrics>,
     recent: Mutex<HashMap<String, Instant>>,
+    /// Latest player token, memory only: Kafka events carry none and follow a playback.
+    last_token: Mutex<Option<String>>,
     /// At most 1 background prefetch at a time so HDD heads are never thrashed.
     gate: Arc<Semaphore>,
 }
