@@ -81,7 +81,14 @@ impl Prefetcher {
             tail_bytes: tail_mb * 1024 * 1024,
             metrics,
             recent: Mutex::new(HashMap::new()),
+            last_token: Mutex::new(None),
             gate: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    pub fn remember_token(&self, token: String) {
+        if let Ok(mut last) = self.last_token.lock() {
+            *last = Some(token);
         }
     }
 
@@ -97,7 +104,9 @@ impl Prefetcher {
         }
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            let token = caller_token.or_else(|| this.jellyfin_token.clone());
+            let token = caller_token
+                .or_else(|| this.jellyfin_token.clone())
+                .or_else(|| this.last_token.lock().ok()?.clone());
             let Some(token) = token else {
                 return;
             };
