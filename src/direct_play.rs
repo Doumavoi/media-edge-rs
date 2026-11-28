@@ -11,8 +11,8 @@ use std::fs::Metadata;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::UNIX_EPOCH;
 use tokio::fs::File;
@@ -20,15 +20,7 @@ use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 
 pub type ProxyBody = BoxBody<Bytes, std::io::Error>;
 
-/// Bytes per disk read. `STREAM_CHUNK_KB` overrides it, to compare sizes on real disks.
-static STREAM_CHUNK_BYTES: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("STREAM_CHUNK_KB")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|kb| (64..=16 * 1024).contains(kb))
-        .unwrap_or(256)
-        * 1024
-});
+const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteRange {
@@ -178,7 +170,7 @@ impl Body for FileRangeBody {
         if *this.remaining == 0 {
             return Poll::Ready(None);
         }
-        let to_read = (*this.remaining as usize).min(*STREAM_CHUNK_BYTES);
+        let to_read = (*this.remaining as usize).min(STREAM_CHUNK_BYTES);
         if this.buf.capacity() < to_read {
             this.buf.reserve(to_read);
         }
@@ -254,15 +246,13 @@ pub async fn serve_file_direct(
         Empty::new().map_err(|never| match never {}).boxed()
     } else {
         let mut async_file = File::from_std(std_file);
-        // tokio caps one blocking read at 2 MiB unless told otherwise.
-        async_file.set_max_buf_size(*STREAM_CHUNK_BYTES);
         if start > 0 {
             async_file.seek(SeekFrom::Start(start)).await?;
         }
         FileRangeBody {
             file: async_file,
             remaining: len,
-            buf: BytesMut::with_capacity(*STREAM_CHUNK_BYTES),
+            buf: BytesMut::with_capacity(STREAM_CHUNK_BYTES),
             metrics: Arc::clone(&metrics),
         }
         .boxed()
