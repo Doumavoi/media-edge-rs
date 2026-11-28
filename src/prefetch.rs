@@ -335,16 +335,14 @@ impl Prefetcher {
     }
 }
 
-/// Read the first `head_bytes` and last `tail_bytes` (MKV Cues index) of `path`
-/// to warm the Linux kernel page cache cleanly.
-fn warm_page_cache(path: &Path, head_bytes: u64, tail_bytes: u64) -> anyhow::Result<u64> {
-    let mut f = File::open(path)?;
-    let total = f.metadata()?.len();
-    let mut buf = vec![0u8; 1024 * 1024];
+/// Read `len` bytes starting at `offset` into `buf`, returning actual bytes read.
+fn read_range(f: &mut File, offset: u64, len: u64, buf: &mut [u8]) -> anyhow::Result<u64> {
+    if len == 0 {
+        return Ok(0);
+    }
+    f.seek(SeekFrom::Start(offset))?;
+    let mut rem = len;
     let mut read_total = 0u64;
-
-    // 1. Warm start of file (EBML headers + opening minutes)
-    let mut rem = total.min(head_bytes);
     while rem > 0 {
         let want = (rem as usize).min(buf.len());
         let n = f.read(&mut buf[..want])?;
@@ -354,24 +352,38 @@ fn warm_page_cache(path: &Path, head_bytes: u64, tail_bytes: u64) -> anyhow::Res
         rem -= n as u64;
         read_total += n as u64;
     }
+    Ok(read_total)
+}
 
-    // 2. Warm tail of file (MKV Cues seek index)
-    if total > head_bytes + tail_bytes && tail_bytes > 0 {
-        let tail_start = total - tail_bytes;
-        f.seek(SeekFrom::Start(tail_start))?;
-        let mut rem_tail = tail_bytes;
-        while rem_tail > 0 {
-            let want = (rem_tail as usize).min(buf.len());
-            let n = f.read(&mut buf[..want])?;
-            if n == 0 {
-                break;
-            }
-            rem_tail -= n as u64;
-            read_total += n as u64;
-        }
+/// Read the first `head_bytes` and last `tail_bytes` (MKV Cues index) of `path`
+/// twice: the first pass pulls pages from disk into Linux page cache, and the
+/// fast in-RAM second pass marks every folio accessed so Linux promotes them
+/// from `Inactive(file)` to `Active(file)` (preventing premature kswapd eviction).
+fn warm_page_cache(path: &Path, head_bytes: u64, tail_bytes: u64) -> anyhow::Result<u64> {
+    let mut f = File::open(path)?;
+    let total = f.metadata()?.len();
+    let mut buf = vec![0u8; 1024 * 1024];
+
+    let head_len = total.min(head_bytes);
+    let tail_range = if total > head_bytes + tail_bytes && tail_bytes > 0 {
+        Some((total - tail_bytes, tail_bytes))
+    } else {
+        None
+    };
+
+    // Pass 1: load opening + MKV Cues into kernel page cache.
+    let mut warmed_bytes = read_range(&mut f, 0, head_len, &mut buf)?;
+    if let Some((tail_start, tail_len)) = tail_range {
+        warmed_bytes += read_range(&mut f, tail_start, tail_len, &mut buf)?;
     }
 
-    Ok(read_total)
+    // Pass 2 (pure RAM, ~5-10 ms): promote warmed folios to Active(file).
+    let _ = read_range(&mut f, 0, head_len, &mut buf)?;
+    if let Some((tail_start, tail_len)) = tail_range {
+        let _ = read_range(&mut f, tail_start, tail_len, &mut buf)?;
+    }
+
+    Ok(warmed_bytes)
 }
 
 pub fn spawn_hot_media_warmer(prefetcher: Arc<Prefetcher>, interval_secs: u64, max_items: usize) {
