@@ -14,6 +14,8 @@ pub struct EdgeMetrics {
     pub websocket_upgrades: AtomicU64,
     pub prefetches_total: AtomicU64,
     pub prefetch_bytes_total: AtomicU64,
+    pub hot_warm_runs: AtomicU64,
+    pub hot_warm_items: AtomicU64,
     pub kafka_events_consumed: AtomicU64,
 }
 
@@ -139,6 +141,28 @@ impl EdgeMetrics {
             out,
             "media_edge_prefetch_bytes_total {}",
             self.prefetch_bytes_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP media_edge_hot_warm_runs_total Periodic hot-media (Resume/NextUp/Latest) warming cycles completed."
+        );
+        let _ = writeln!(out, "# TYPE media_edge_hot_warm_runs_total counter");
+        let _ = writeln!(
+            out,
+            "media_edge_hot_warm_runs_total {}",
+            self.hot_warm_runs.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP media_edge_hot_warm_items_total Media files prewarmed by the hot-media warmer."
+        );
+        let _ = writeln!(out, "# TYPE media_edge_hot_warm_items_total counter");
+        let _ = writeln!(
+            out,
+            "media_edge_hot_warm_items_total {}",
+            self.hot_warm_items.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(

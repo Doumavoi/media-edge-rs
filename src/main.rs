@@ -6,7 +6,9 @@ mod proxy;
 
 use crate::cache::{ImageCache, MediaPathCache};
 use crate::metrics::EdgeMetrics;
-use crate::prefetch::{Prefetcher, spawn_kafka_prefetch_consumer};
+use crate::prefetch::{
+    PrefetchConfig, Prefetcher, spawn_hot_media_warmer, spawn_kafka_prefetch_consumer,
+};
 use crate::proxy::{EdgeState, HttpClient, handle_request};
 use anyhow::Context;
 use bytes::Bytes;
@@ -81,6 +83,8 @@ async fn main() -> anyhow::Result<()> {
     let image_cache_mb = env_u64("IMAGE_CACHE_MAX_MB", 128) as usize;
     let prefetch_head_mb = env_u64("PREFETCH_HEAD_MB", 64);
     let prefetch_tail_mb = env_u64("PREFETCH_TAIL_MB", 8);
+    let hot_warm_interval_secs = env_u64("HOT_WARM_INTERVAL_SECS", 1800);
+    let hot_warm_max_items = env_u64("HOT_WARM_MAX_ITEMS", 20) as usize;
 
     let kafka_brokers = env_opt("KAFKA_BROKERS");
     let kafka_topic = env_or("KAFKA_TOPIC", "now-playing");
@@ -95,14 +99,22 @@ async fn main() -> anyhow::Result<()> {
 
     let prefetcher = Arc::new(Prefetcher::new(
         http_api.clone(),
-        jellyfin_base_url.clone(),
-        jellyfin_token,
-        media_prefix.clone(),
-        disk_roots.clone(),
-        prefetch_head_mb,
-        prefetch_tail_mb,
+        PrefetchConfig {
+            jellyfin_url: jellyfin_base_url.clone(),
+            jellyfin_token,
+            media_prefix: media_prefix.clone(),
+            disk_roots: disk_roots.clone(),
+            head_mb: prefetch_head_mb,
+            tail_mb: prefetch_tail_mb,
+        },
         Arc::clone(&metrics),
     ));
+
+    spawn_hot_media_warmer(
+        Arc::clone(&prefetcher),
+        hot_warm_interval_secs,
+        hot_warm_max_items,
+    );
 
     if let Some(brokers) = kafka_brokers {
         spawn_kafka_prefetch_consumer(

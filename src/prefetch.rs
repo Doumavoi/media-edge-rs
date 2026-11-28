@@ -4,7 +4,7 @@ use krafka::Kafka;
 use krafka::consumer::{AutoOffsetReset, GroupProtocol};
 use reqwest::Client;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -45,6 +45,21 @@ struct JellyfinItem {
     series_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct JellyfinUser {
+    id: String,
+}
+
+pub struct PrefetchConfig {
+    pub jellyfin_url: String,
+    pub jellyfin_token: Option<String>,
+    pub media_prefix: String,
+    pub disk_roots: Vec<(String, &'static str)>,
+    pub head_mb: u64,
+    pub tail_mb: u64,
+}
+
 pub struct Prefetcher {
     http: Client,
     jellyfin_url: String,
@@ -55,32 +70,22 @@ pub struct Prefetcher {
     tail_bytes: u64,
     metrics: Arc<EdgeMetrics>,
     recent: Mutex<HashMap<String, Instant>>,
-    /// Latest player token, memory only: Kafka events carry none and follow a playback.
+    /// Latest player token, memory only: Kafka events & hot-warmer reuse it without storing secrets.
     last_token: Mutex<Option<String>>,
     /// At most 1 background prefetch at a time so HDD heads are never thrashed.
     gate: Arc<Semaphore>,
 }
 
 impl Prefetcher {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        http: Client,
-        jellyfin_url: String,
-        jellyfin_token: Option<String>,
-        media_prefix: String,
-        disk_roots: Vec<(String, &'static str)>,
-        head_mb: u64,
-        tail_mb: u64,
-        metrics: Arc<EdgeMetrics>,
-    ) -> Self {
+    pub fn new(http: Client, cfg: PrefetchConfig, metrics: Arc<EdgeMetrics>) -> Self {
         Self {
             http,
-            jellyfin_url: jellyfin_url.trim_end_matches('/').to_string(),
-            jellyfin_token,
-            media_prefix,
-            disk_roots,
-            head_bytes: head_mb * 1024 * 1024,
-            tail_bytes: tail_mb * 1024 * 1024,
+            jellyfin_url: cfg.jellyfin_url.trim_end_matches('/').to_string(),
+            jellyfin_token: cfg.jellyfin_token,
+            media_prefix: cfg.media_prefix,
+            disk_roots: cfg.disk_roots,
+            head_bytes: cfg.head_mb * 1024 * 1024,
+            tail_bytes: cfg.tail_mb * 1024 * 1024,
             metrics,
             recent: Mutex::new(HashMap::new()),
             last_token: Mutex::new(None),
@@ -92,6 +97,12 @@ impl Prefetcher {
         if let Ok(mut last) = self.last_token.lock() {
             *last = Some(token);
         }
+    }
+
+    fn active_token(&self, caller_token: Option<String>) -> Option<String> {
+        caller_token
+            .or_else(|| self.jellyfin_token.clone())
+            .or_else(|| self.last_token.lock().ok()?.clone())
     }
 
     pub fn trigger_next_episode(
@@ -106,10 +117,7 @@ impl Prefetcher {
         }
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            let token = caller_token
-                .or_else(|| this.jellyfin_token.clone())
-                .or_else(|| this.last_token.lock().ok()?.clone());
-            let Some(token) = token else {
+            let Some(token) = this.active_token(caller_token) else {
                 return;
             };
             let sid = match series_id {
@@ -125,9 +133,127 @@ impl Prefetcher {
                 && let Some((disk_path, disk_label)) =
                     resolve_direct_disk_path(&next_path, &this.media_prefix, &this.disk_roots)
             {
-                this.prefetch_file(disk_path, disk_label).await;
+                this.prefetch_file(disk_path, disk_label, "next-episode")
+                    .await;
             }
         });
+    }
+
+    /// Prewarm Continue Watching + Next Up + Latest added media into the Linux kernel page cache.
+    pub async fn warm_hot_media_once(&self, max_items: usize) -> usize {
+        if max_items == 0 {
+            return 0;
+        }
+        let Some(token) = self.active_token(None) else {
+            debug!("hot-media warmer waiting for first player token");
+            return 0;
+        };
+
+        let user_ids = self.fetch_user_ids(&token).await;
+        let mut candidate_paths: Vec<String> = Vec::new();
+        let mut seen_paths: HashSet<String> = HashSet::new();
+
+        let mut push_items = |items: Vec<JellyfinItem>| {
+            for item in items {
+                if let Some(path) = item.path
+                    && seen_paths.insert(path.clone())
+                {
+                    candidate_paths.push(path);
+                }
+            }
+        };
+
+        // 1. Continue Watching & Next Up for every visible user (highest probability of next click!)
+        for uid in &user_ids {
+            let resume_url = format!(
+                "{}/Users/{uid}/Items/Resume?Limit=6&MediaTypes=Video&Fields=Path",
+                self.jellyfin_url
+            );
+            push_items(self.fetch_items(&resume_url, &token).await);
+
+            let nextup_url = format!(
+                "{}/Shows/NextUp?UserId={uid}&Limit=6&Fields=Path",
+                self.jellyfin_url
+            );
+            push_items(self.fetch_items(&nextup_url, &token).await);
+        }
+
+        // 2. Recently added movies & episodes
+        let latest_url = format!(
+            "{}/Items?SortBy=DateCreated&SortOrder=Descending&IncludeItemTypes=Movie,Episode&Recursive=true&Limit=8&Fields=Path",
+            self.jellyfin_url
+        );
+        push_items(self.fetch_items(&latest_url, &token).await);
+
+        let mut warmed = 0usize;
+        for jf_path in candidate_paths.into_iter().take(max_items) {
+            if let Some((disk_path, disk_label)) =
+                resolve_direct_disk_path(&jf_path, &self.media_prefix, &self.disk_roots)
+                && self.prefetch_file(disk_path, disk_label, "hot-warm").await
+            {
+                warmed += 1;
+                self.metrics.hot_warm_items.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+
+        if warmed > 0 {
+            self.metrics.hot_warm_runs.fetch_add(1, Ordering::Relaxed);
+            info!(
+                warmed,
+                max_items,
+                users = user_ids.len(),
+                "hot-media page-cache warming cycle complete"
+            );
+        }
+        warmed
+    }
+
+    async fn fetch_user_ids(&self, token: &str) -> Vec<String> {
+        let auth = format!("MediaBrowser Token=\"{token}\"");
+        if let Ok(resp) = self
+            .http
+            .get(format!("{}/Users", self.jellyfin_url))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(users) = resp.json::<Vec<JellyfinUser>>().await
+        {
+            return users.into_iter().map(|u| u.id).collect();
+        }
+        // Fallback for non-admin tokens: only the caller's own profile.
+        if let Ok(resp) = self
+            .http
+            .get(format!("{}/Users/Me", self.jellyfin_url))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(me) = resp.json::<JellyfinUser>().await
+        {
+            return vec![me.id];
+        }
+        Vec::new()
+    }
+
+    async fn fetch_items(&self, url: &str, token: &str) -> Vec<JellyfinItem> {
+        let Ok(resp) = self
+            .http
+            .get(url)
+            .header("Authorization", format!("MediaBrowser Token=\"{token}\""))
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        resp.json::<JellyfinItemsResp>()
+            .await
+            .map(|r| r.items)
+            .unwrap_or_default()
     }
 
     /// False if this episode was already handled within the cooldown.
@@ -143,18 +269,11 @@ impl Prefetcher {
 
     async fn fetch_series_id(&self, item_id: &str, token: &str) -> Option<String> {
         let url = format!("{}/Items?Ids={item_id}", self.jellyfin_url);
-        let resp = self
-            .http
-            .get(&url)
-            .header("Authorization", format!("MediaBrowser Token=\"{token}\""))
-            .send()
+        self.fetch_items(&url, token)
             .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let body: JellyfinItemsResp = resp.json().await.ok()?;
-        body.items.into_iter().next().and_then(|i| i.series_id)
+            .into_iter()
+            .next()
+            .and_then(|i| i.series_id)
     }
 
     async fn fetch_next_episode_path(
@@ -167,27 +286,21 @@ impl Prefetcher {
             "{}/Shows/{series_id}/Episodes?AdjacentTo={current_id}&Fields=Path",
             self.jellyfin_url
         );
-        let resp = self
-            .http
-            .get(&url)
-            .header("Authorization", format!("MediaBrowser Token=\"{token}\""))
-            .send()
-            .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let body: JellyfinItemsResp = resp.json().await.ok()?;
-        let pos = body
-            .items
+        let items = self.fetch_items(&url, token).await;
+        let pos = items
             .iter()
             .position(|it| it.id.eq_ignore_ascii_case(current_id))?;
-        body.items.get(pos + 1).and_then(|it| it.path.clone())
+        items.get(pos + 1).and_then(|it| it.path.clone())
     }
 
-    async fn prefetch_file(&self, path: PathBuf, disk_label: &'static str) {
+    async fn prefetch_file(
+        &self,
+        path: PathBuf,
+        disk_label: &'static str,
+        reason: &'static str,
+    ) -> bool {
         let Ok(_permit) = self.gate.clone().acquire_owned().await else {
-            return;
+            return false;
         };
         let head = self.head_bytes;
         let tail = self.tail_bytes;
@@ -202,17 +315,21 @@ impl Prefetcher {
                     .prefetch_bytes_total
                     .fetch_add(bytes, Ordering::Relaxed);
                 info!(
+                    reason,
                     file = %path_for_log.display(),
                     disk = disk_label,
                     prefetched_mb = bytes / (1024 * 1024),
-                    "prefetched next episode head + MKV Cues into kernel page cache"
+                    "prefetched head + MKV Cues into kernel page cache"
                 );
+                true
             }
             Ok(Err(err)) => {
-                warn!(file = %path_for_log.display(), error = %err, "prefetch failed");
+                warn!(reason, file = %path_for_log.display(), error = %err, "prefetch failed");
+                false
             }
             Err(err) => {
-                warn!(error = %err, "prefetch task panicked");
+                warn!(reason, error = %err, "prefetch task panicked");
+                false
             }
         }
     }
@@ -255,6 +372,30 @@ fn warm_page_cache(path: &Path, head_bytes: u64, tail_bytes: u64) -> anyhow::Res
     }
 
     Ok(read_total)
+}
+
+pub fn spawn_hot_media_warmer(prefetcher: Arc<Prefetcher>, interval_secs: u64, max_items: usize) {
+    if interval_secs == 0 || max_items == 0 {
+        return;
+    }
+    tokio::spawn(async move {
+        // Wait briefly for startup / first client token, then warm immediately.
+        loop {
+            if prefetcher.active_token(None).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+        prefetcher.warm_hot_media_once(max_items).await;
+
+        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            prefetcher.warm_hot_media_once(max_items).await;
+        }
+    });
 }
 
 pub fn spawn_kafka_prefetch_consumer(

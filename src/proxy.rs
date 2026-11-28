@@ -268,6 +268,41 @@ async fn resolve_media_for_caller(
     Some(resolved)
 }
 
+/// Avoid triggering 72 MiB next-episode HDD prefetches on HEAD checks, metadata probes,
+/// or tiny bounded Range requests (< 4 MiB).
+pub fn is_playback_range(method: &Method, range_header: Option<&str>) -> bool {
+    if method != Method::GET {
+        return false;
+    }
+    let Some(raw) = range_header else {
+        return true;
+    };
+    let Some(spec) = raw.trim().strip_prefix("bytes=") else {
+        return false;
+    };
+    if spec.contains(',') {
+        return false;
+    }
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return false;
+    };
+    if start_str.is_empty() {
+        // Suffix range (e.g. bytes=-1048576 for MKV Cues probe)
+        return false;
+    }
+    if end_str.trim().is_empty() {
+        // Open-ended streaming range (bytes=0-, bytes=123456-)
+        return true;
+    }
+    match (
+        start_str.trim().parse::<u64>(),
+        end_str.trim().parse::<u64>(),
+    ) {
+        (Ok(start), Ok(end)) if end >= start => (end - start + 1) >= 4 * 1024 * 1024,
+        _ => false,
+    }
+}
+
 pub async fn handle_request(
     req: Request<Incoming>,
     state: Arc<EdgeState>,
@@ -290,11 +325,16 @@ pub async fn handle_request(
         if let Some(token) = extract_jellyfin_token(&req)
             && let Some(resolved) = resolve_media_for_caller(&state, &item_id, &token).await
         {
-            if resolved
-                .item_type
-                .as_deref()
-                .map(|t| t.eq_ignore_ascii_case("Episode"))
-                .unwrap_or(false)
+            let range_hdr = req
+                .headers()
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok());
+            if is_playback_range(req.method(), range_hdr)
+                && resolved
+                    .item_type
+                    .as_deref()
+                    .map(|t| t.eq_ignore_ascii_case("Episode"))
+                    .unwrap_or(false)
             {
                 state.prefetcher.trigger_next_episode(
                     item_id.clone(),
@@ -670,5 +710,17 @@ mod tests {
             parse_mediabrowser_token("MediaBrowser Token=baretoken, Version=\"1.0\""),
             Some("baretoken".to_string())
         );
+    }
+
+    #[test]
+    fn skips_prefetch_on_head_or_small_probe_ranges() {
+        assert!(!is_playback_range(&Method::HEAD, None));
+        assert!(!is_playback_range(&Method::GET, Some("bytes=0-1")));
+        assert!(!is_playback_range(&Method::GET, Some("bytes=0-1048575")));
+        assert!(!is_playback_range(&Method::GET, Some("bytes=-1048576")));
+        assert!(is_playback_range(&Method::GET, None));
+        assert!(is_playback_range(&Method::GET, Some("bytes=0-")));
+        assert!(is_playback_range(&Method::GET, Some("bytes=10485760-")));
+        assert!(is_playback_range(&Method::GET, Some("bytes=0-67108863")));
     }
 }
