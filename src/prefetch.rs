@@ -15,6 +15,10 @@ use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 const PREFETCH_COOLDOWN: Duration = Duration::from_secs(900);
+/// Opening container headers (EBML/Tracks/SeekHead) warmed when resuming mid-file.
+const RESUME_HEADER_BYTES: u64 = 4 * 1024 * 1024;
+/// Cushion before the estimated linear resume byte offset to absorb VBR bitrate variance.
+const RESUME_BACK_CUSHION_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct NowPlayingEvent {
@@ -37,12 +41,39 @@ struct JellyfinItemsResp {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+struct JellyfinUserData {
+    #[serde(default)]
+    playback_position_ticks: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 struct JellyfinItem {
     id: String,
     #[serde(default)]
     path: Option<String>,
     #[serde(default)]
     series_id: Option<String>,
+    #[serde(default)]
+    run_time_ticks: Option<u64>,
+    #[serde(default)]
+    user_data: Option<JellyfinUserData>,
+}
+
+struct WarmTarget {
+    path: String,
+    resume_fraction: Option<f64>,
+}
+
+fn compute_resume_fraction(item: &JellyfinItem) -> Option<f64> {
+    let pos = item.user_data.as_ref()?.playback_position_ticks;
+    let dur = item.run_time_ticks?;
+    if pos == 0 || dur == 0 || pos >= dur {
+        return None;
+    }
+    let frac = pos as f64 / dur as f64;
+    // Ignore tiny starts (< 2%) where opening head_bytes already cover the playback position.
+    (0.02..=0.98).contains(&frac).then_some(frac)
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,13 +164,14 @@ impl Prefetcher {
                 && let Some((disk_path, disk_label)) =
                     resolve_direct_disk_path(&next_path, &this.media_prefix, &this.disk_roots)
             {
-                this.prefetch_file(disk_path, disk_label, "next-episode")
+                this.prefetch_file(disk_path, disk_label, "next-episode", None)
                     .await;
             }
         });
     }
 
-    /// Prewarm Continue Watching + Next Up + Latest added media into the Linux kernel page cache.
+    /// Prewarm Continue Watching (around exact resume offset!) + Next Up + Latest added media
+    /// into the Linux kernel page cache.
     pub async fn warm_hot_media_once(&self, max_items: usize) -> usize {
         if max_items == 0 {
             return 0;
@@ -150,15 +182,23 @@ impl Prefetcher {
         };
 
         let user_ids = self.fetch_user_ids(&token).await;
-        let mut candidate_paths: Vec<String> = Vec::new();
+        let mut targets: Vec<WarmTarget> = Vec::new();
         let mut seen_paths: HashSet<String> = HashSet::new();
 
-        let mut push_items = |items: Vec<JellyfinItem>| {
+        let mut push_items = |items: Vec<JellyfinItem>, with_resume: bool| {
             for item in items {
+                let resume_fraction = if with_resume {
+                    compute_resume_fraction(&item)
+                } else {
+                    None
+                };
                 if let Some(path) = item.path
                     && seen_paths.insert(path.clone())
                 {
-                    candidate_paths.push(path);
+                    targets.push(WarmTarget {
+                        path,
+                        resume_fraction,
+                    });
                 }
             }
         };
@@ -169,13 +209,13 @@ impl Prefetcher {
                 "{}/Users/{uid}/Items/Resume?Limit=6&MediaTypes=Video&Fields=Path",
                 self.jellyfin_url
             );
-            push_items(self.fetch_items(&resume_url, &token).await);
+            push_items(self.fetch_items(&resume_url, &token).await, true);
 
             let nextup_url = format!(
                 "{}/Shows/NextUp?UserId={uid}&Limit=6&Fields=Path",
                 self.jellyfin_url
             );
-            push_items(self.fetch_items(&nextup_url, &token).await);
+            push_items(self.fetch_items(&nextup_url, &token).await, false);
         }
 
         // 2. Recently added movies & episodes
@@ -183,13 +223,15 @@ impl Prefetcher {
             "{}/Items?SortBy=DateCreated&SortOrder=Descending&IncludeItemTypes=Movie,Episode&Recursive=true&Limit=8&Fields=Path",
             self.jellyfin_url
         );
-        push_items(self.fetch_items(&latest_url, &token).await);
+        push_items(self.fetch_items(&latest_url, &token).await, false);
 
         let mut warmed = 0usize;
-        for jf_path in candidate_paths.into_iter().take(max_items) {
+        for target in targets.into_iter().take(max_items) {
             if let Some((disk_path, disk_label)) =
-                resolve_direct_disk_path(&jf_path, &self.media_prefix, &self.disk_roots)
-                && self.prefetch_file(disk_path, disk_label, "hot-warm").await
+                resolve_direct_disk_path(&target.path, &self.media_prefix, &self.disk_roots)
+                && self
+                    .prefetch_file(disk_path, disk_label, "hot-warm", target.resume_fraction)
+                    .await
             {
                 warmed += 1;
                 self.metrics.hot_warm_items.fetch_add(1, Ordering::Relaxed);
@@ -298,6 +340,7 @@ impl Prefetcher {
         path: PathBuf,
         disk_label: &'static str,
         reason: &'static str,
+        resume_fraction: Option<f64>,
     ) -> bool {
         let Ok(_permit) = self.gate.clone().acquire_owned().await else {
             return false;
@@ -307,19 +350,24 @@ impl Prefetcher {
         let metrics = Arc::clone(&self.metrics);
         let path_for_log = path.clone();
 
-        let res = tokio::task::spawn_blocking(move || warm_page_cache(&path, head, tail)).await;
+        let res = tokio::task::spawn_blocking(move || {
+            warm_page_cache(&path, head, tail, resume_fraction)
+        })
+        .await;
         match res {
             Ok(Ok(bytes)) => {
                 metrics.prefetches_total.fetch_add(1, Ordering::Relaxed);
                 metrics
                     .prefetch_bytes_total
                     .fetch_add(bytes, Ordering::Relaxed);
+                let resume_pct = resume_fraction.map(|f| (f * 100.0).round() as u8);
                 info!(
                     reason,
                     file = %path_for_log.display(),
                     disk = disk_label,
                     prefetched_mb = bytes / (1024 * 1024),
-                    "prefetched head + MKV Cues into kernel page cache"
+                    resume_pct,
+                    "prefetched media ranges into kernel page cache"
                 );
                 true
             }
@@ -333,6 +381,52 @@ impl Prefetcher {
             }
         }
     }
+}
+
+/// Compute non-overlapping `(offset, len)` ranges to warm for a file of `total` bytes.
+/// - Standard (start of playback): `[0..head_bytes]` + tail `[total-tail_bytes..total]`.
+/// - Mid-file resume (`resume_fraction` in 2%..98%): opening container headers (`4 MiB`),
+///   a `head_bytes` window anchored `8 MiB` before the estimated linear resume offset
+///   (to absorb VBR variance), plus tail MKV Cues (`tail_bytes`).
+fn compute_warm_ranges(
+    total: u64,
+    head_bytes: u64,
+    tail_bytes: u64,
+    resume_fraction: Option<f64>,
+) -> Vec<(u64, u64)> {
+    if total == 0 {
+        return Vec::new();
+    }
+    if total <= head_bytes.saturating_add(tail_bytes) {
+        return vec![(0, total)];
+    }
+
+    let tail_start = total - tail_bytes;
+    let mut ranges = Vec::with_capacity(3);
+
+    if let Some(frac) = resume_fraction {
+        let header_len = RESUME_HEADER_BYTES.min(head_bytes).min(total);
+        if header_len > 0 {
+            ranges.push((0, header_len));
+        }
+
+        let approx = ((total as f64) * frac.clamp(0.0, 1.0)) as u64;
+        let win_start = approx
+            .saturating_sub(RESUME_BACK_CUSHION_BYTES)
+            .max(header_len)
+            .min(tail_start);
+        let win_end = win_start.saturating_add(head_bytes).min(tail_start);
+        if win_end > win_start {
+            ranges.push((win_start, win_end - win_start));
+        }
+    } else if head_bytes > 0 {
+        ranges.push((0, head_bytes));
+    }
+
+    if tail_bytes > 0 {
+        ranges.push((tail_start, tail_bytes));
+    }
+    ranges
 }
 
 /// Read `len` bytes starting at `offset` into `buf`, returning actual bytes read.
@@ -355,32 +449,28 @@ fn read_range(f: &mut File, offset: u64, len: u64, buf: &mut [u8]) -> anyhow::Re
     Ok(read_total)
 }
 
-/// Read the first `head_bytes` and last `tail_bytes` (MKV Cues index) of `path`
-/// twice: the first pass pulls pages from disk into Linux page cache, and the
-/// fast in-RAM second pass marks every folio accessed so Linux promotes them
-/// from `Inactive(file)` to `Active(file)` (preventing premature kswapd eviction).
-fn warm_page_cache(path: &Path, head_bytes: u64, tail_bytes: u64) -> anyhow::Result<u64> {
+/// Warm targeted byte ranges of `path` twice: pass 1 pulls pages from disk into the
+/// Linux page cache, and pass 2 re-touches them in RAM (~5-10 ms) to mark folios accessed.
+fn warm_page_cache(
+    path: &Path,
+    head_bytes: u64,
+    tail_bytes: u64,
+    resume_fraction: Option<f64>,
+) -> anyhow::Result<u64> {
     let mut f = File::open(path)?;
     let total = f.metadata()?.len();
+    let ranges = compute_warm_ranges(total, head_bytes, tail_bytes, resume_fraction);
     let mut buf = vec![0u8; 1024 * 1024];
 
-    let head_len = total.min(head_bytes);
-    let tail_range = if total > head_bytes + tail_bytes && tail_bytes > 0 {
-        Some((total - tail_bytes, tail_bytes))
-    } else {
-        None
-    };
-
-    // Pass 1: load opening + MKV Cues into kernel page cache.
-    let mut warmed_bytes = read_range(&mut f, 0, head_len, &mut buf)?;
-    if let Some((tail_start, tail_len)) = tail_range {
-        warmed_bytes += read_range(&mut f, tail_start, tail_len, &mut buf)?;
+    // Pass 1: load ranges from disk into kernel page cache.
+    let mut warmed_bytes = 0u64;
+    for &(offset, len) in &ranges {
+        warmed_bytes += read_range(&mut f, offset, len, &mut buf)?;
     }
 
-    // Pass 2 (pure RAM, ~5-10 ms): promote warmed folios to Active(file).
-    let _ = read_range(&mut f, 0, head_len, &mut buf)?;
-    if let Some((tail_start, tail_len)) = tail_range {
-        let _ = read_range(&mut f, tail_start, tail_len, &mut buf)?;
+    // Pass 2 (pure RAM, ~5-10 ms): mark warmed folios accessed.
+    for &(offset, len) in &ranges {
+        let _ = read_range(&mut f, offset, len, &mut buf)?;
     }
 
     Ok(warmed_bytes)
@@ -470,4 +560,44 @@ async fn run_consumer_loop(
         }
     }
     anyhow::bail!("consumer closed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_standard_and_mid_file_resume_warm_ranges() {
+        let gib10 = 10 * 1024 * 1024 * 1024u64;
+        let head = 64 * 1024 * 1024u64;
+        let tail = 8 * 1024 * 1024u64;
+
+        // Standard: head + tail
+        let std_ranges = compute_warm_ranges(gib10, head, tail, None);
+        assert_eq!(std_ranges, vec![(0, head), (gib10 - tail, tail)]);
+
+        // Resume at 50%: 4 MiB header + 64 MiB window around 5 GiB (-8 MiB) + 8 MiB tail
+        let res_ranges = compute_warm_ranges(gib10, head, tail, Some(0.5));
+        assert_eq!(res_ranges.len(), 3);
+        assert_eq!(res_ranges[0], (0, RESUME_HEADER_BYTES));
+        assert_eq!(res_ranges[1], (gib10 / 2 - RESUME_BACK_CUSHION_BYTES, head));
+        assert_eq!(res_ranges[2], (gib10 - tail, tail));
+    }
+
+    #[test]
+    fn filters_trivial_resume_fractions() {
+        let mk = |pos, dur| JellyfinItem {
+            id: "x".into(),
+            path: Some("/media/a.mkv".into()),
+            series_id: None,
+            run_time_ticks: Some(dur),
+            user_data: Some(JellyfinUserData {
+                playback_position_ticks: pos,
+            }),
+        };
+        assert_eq!(compute_resume_fraction(&mk(0, 1000)), None);
+        assert_eq!(compute_resume_fraction(&mk(10, 1000)), None); // 1% -> head already covers
+        assert_eq!(compute_resume_fraction(&mk(995, 1000)), None); // 99.5% -> tail already covers
+        assert_eq!(compute_resume_fraction(&mk(500, 1000)), Some(0.5));
+    }
 }

@@ -7,6 +7,7 @@ pub struct EdgeMetrics {
     pub direct_play_bytes: AtomicU64,
     pub direct_play_fallbacks: AtomicU64,
     pub image_cache_hits: AtomicU64,
+    pub image_cache_not_modified: AtomicU64,
     pub image_cache_misses: AtomicU64,
     pub image_cache_bytes: AtomicUsize,
     pub image_cache_entries: AtomicUsize,
@@ -64,6 +65,20 @@ impl EdgeMetrics {
             out,
             "media_edge_image_cache_hits_total {}",
             self.image_cache_hits.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP media_edge_image_cache_not_modified_total Poster/image cache hits answered with 304 Not Modified."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE media_edge_image_cache_not_modified_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "media_edge_image_cache_not_modified_total {}",
+            self.image_cache_not_modified.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(

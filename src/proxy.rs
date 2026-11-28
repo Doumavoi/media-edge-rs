@@ -5,7 +5,7 @@ use crate::prefetch::Prefetcher;
 use bytes::Bytes;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Uri};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -171,6 +171,39 @@ fn hash_token(token: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     token.hash(&mut hasher);
     hasher.finish()
+}
+
+fn compute_etag(bytes: &[u8]) -> String {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("\"{:016x}-{:x}\"", hasher.finish(), bytes.len())
+}
+
+/// Weak-comparison ETag matcher per RFC 9110 §13.1.2 for `If-None-Match`.
+pub fn if_none_match_matches(header_val: &str, etag: &str) -> bool {
+    fn norm(s: &str) -> &str {
+        let t = s.trim();
+        t.strip_prefix("W/")
+            .or_else(|| t.strip_prefix("w/"))
+            .unwrap_or(t)
+            .trim()
+    }
+    let target = norm(etag);
+    if target.is_empty() {
+        return false;
+    }
+    header_val.split(',').any(|cand| {
+        let c = cand.trim();
+        c == "*" || norm(c) == target
+    })
+}
+
+fn default_image_cache_control(path_and_query: &str) -> String {
+    if path_and_query.to_ascii_lowercase().contains("tag=") {
+        "public, max-age=604800, immutable".to_string()
+    } else {
+        "private, max-age=3600".to_string()
+    }
 }
 
 fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
@@ -391,6 +424,31 @@ pub async fn handle_request(
                 .metrics
                 .image_cache_hits
                 .fetch_add(1, Ordering::Relaxed);
+            let client_inm = req
+                .headers()
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok());
+            if let (Some(inm), Some(etag)) = (client_inm, cached.etag.as_deref())
+                && if_none_match_matches(inm, etag)
+            {
+                state
+                    .metrics
+                    .image_cache_not_modified
+                    .fetch_add(1, Ordering::Relaxed);
+                let mut resp = Response::new(Empty::new().map_err(|never| match never {}).boxed());
+                *resp.status_mut() = StatusCode::NOT_MODIFIED;
+                let h = resp.headers_mut();
+                if let Ok(v) = HeaderValue::from_str(etag) {
+                    h.insert(header::ETAG, v);
+                }
+                if let Some(cc) = &cached.cache_control
+                    && let Ok(v) = HeaderValue::from_str(cc)
+                {
+                    h.insert(header::CACHE_CONTROL, v);
+                }
+                h.insert("x-media-edge", HeaderValue::from_static("image-304"));
+                return Ok(resp);
+            }
             let mut resp = Response::new(
                 Full::new(cached.body)
                     .map_err(|never| match never {})
@@ -440,6 +498,7 @@ async fn proxy_and_cache_image(
         .path_and_query()
         .map(|p| p.as_str())
         .unwrap_or("/");
+    let default_cc = default_image_cache_control(pq);
     let Ok(upstream_uri) = format!("http://{}{}", state.upstream_addr, pq).parse::<Uri>() else {
         return text_response(StatusCode::BAD_REQUEST, "invalid uri\n".into());
     };
@@ -477,18 +536,30 @@ async fn proxy_and_cache_image(
                     .headers
                     .get(header::ETAG)
                     .and_then(|v| v.to_str().ok())
-                    .map(|s| s.to_string());
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| compute_etag(&bytes));
                 let cc = parts
                     .headers
                     .get(header::CACHE_CONTROL)
                     .and_then(|v| v.to_str().ok())
-                    .map(|s| s.to_string());
+                    .map(|s| s.to_string())
+                    .unwrap_or(default_cc);
+                if !parts.headers.contains_key(header::ETAG)
+                    && let Ok(v) = HeaderValue::from_str(&etag)
+                {
+                    parts.headers.insert(header::ETAG, v);
+                }
+                if !parts.headers.contains_key(header::CACHE_CONTROL)
+                    && let Ok(v) = HeaderValue::from_str(&cc)
+                {
+                    parts.headers.insert(header::CACHE_CONTROL, v);
+                }
                 let (used_bytes, entries) = state.image_cache.insert(
                     cache_key,
                     CachedImage {
                         content_type: ct,
-                        etag,
-                        cache_control: cc,
+                        etag: Some(etag),
+                        cache_control: Some(cc),
                         body: bytes.clone(),
                     },
                 );
@@ -722,5 +793,18 @@ mod tests {
         assert!(is_playback_range(&Method::GET, Some("bytes=0-")));
         assert!(is_playback_range(&Method::GET, Some("bytes=10485760-")));
         assert!(is_playback_range(&Method::GET, Some("bytes=0-67108863")));
+    }
+
+    #[test]
+    fn matches_if_none_match_etags_rfc9110() {
+        assert!(if_none_match_matches("\"abc123\"", "\"abc123\""));
+        assert!(if_none_match_matches("W/\"abc123\"", "\"abc123\""));
+        assert!(if_none_match_matches("\"abc123\"", "W/\"abc123\""));
+        assert!(if_none_match_matches(
+            "\"other\", W/\"abc123\", \"zzz\"",
+            "\"abc123\""
+        ));
+        assert!(if_none_match_matches("*", "\"abc123\""));
+        assert!(!if_none_match_matches("\"different\"", "\"abc123\""));
     }
 }
