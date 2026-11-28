@@ -321,6 +321,12 @@ pub async fn handle_request(
                 }
             }
         }
+        // Never log the query string: it may carry an api_key.
+        warn!(
+            item_id = %item_id,
+            has_token = extract_jellyfin_token(&req).is_some(),
+            "direct play candidate sent to Jellyfin"
+        );
         state
             .metrics
             .direct_play_fallbacks
