@@ -225,8 +225,11 @@ impl Prefetcher {
         );
         push_items(self.fetch_items(&latest_url, &token).await, false);
 
+        // Select top `max_items` by priority (Resume > NextUp > Latest), then warm in reverse
+        // order so highest-priority Resume items land freshest at the head of Linux's LRU.
+        let selected: Vec<WarmTarget> = targets.into_iter().take(max_items).collect();
         let mut warmed = 0usize;
-        for target in targets.into_iter().take(max_items) {
+        for target in selected.into_iter().rev() {
             if let Some((disk_path, disk_label)) =
                 resolve_direct_disk_path(&target.path, &self.media_prefix, &self.disk_roots)
                 && self
