@@ -1,0 +1,29 @@
+[package]
+name = "media-edge"
+version = "0.1.0"
+edition = "2024"
+description = "High-performance Rust streaming edge proxy for Jellyfin/Infuse: direct ext4 Range serving, RAM poster LRU cache, and Kafka-driven next-episode prefetcher"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "client-legacy"] }
+krafka = "0.32"
+libc = "0.2"
+pin-project-lite = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"
