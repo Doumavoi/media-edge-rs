@@ -1,9 +1,10 @@
 use crate::metrics::EdgeMetrics;
+use anyhow::Context as _;
 use bytes::{Bytes, BytesMut};
 use http::header::{self, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Empty, Full};
+use http_body_util::{BodyExt, Empty};
 use hyper::body::{Body, Frame, Incoming};
 use pin_project_lite::pin_project;
 use std::fs::Metadata;
@@ -221,28 +222,20 @@ pub async fn serve_file_direct(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok());
 
+    // File replaced since the player's first request: don't splice two files together.
+    if let Some(if_range) = req.headers().get(header::IF_RANGE) {
+        anyhow::ensure!(if_range.as_bytes() == etag.as_bytes(), "If-Range mismatch");
+    }
+
     let (status, start, len, content_range) = if let Some(raw_range) = range_hdr {
-        match parse_range_header(raw_range, total_len) {
-            Some(r) => (
-                StatusCode::PARTIAL_CONTENT,
-                r.start,
-                r.len(),
-                Some(format!("bytes {}-{}/{}", r.start, r.end, total_len)),
-            ),
-            None => {
-                let mut resp = Response::new(
-                    Full::new(Bytes::from_static(b"Range Not Satisfiable\n"))
-                        .map_err(|never| match never {})
-                        .boxed(),
-                );
-                *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
-                resp.headers_mut().insert(
-                    header::CONTENT_RANGE,
-                    HeaderValue::from_str(&format!("bytes */{total_len}"))?,
-                );
-                return Ok(resp);
-            }
-        }
+        // Multi-range, malformed or unsatisfiable: Jellyfin answers those.
+        let r = parse_range_header(raw_range, total_len).context("unsupported Range")?;
+        (
+            StatusCode::PARTIAL_CONTENT,
+            r.start,
+            r.len(),
+            Some(format!("bytes {}-{}/{}", r.start, r.end, total_len)),
+        )
     } else {
         (StatusCode::OK, 0, total_len, None)
     };
