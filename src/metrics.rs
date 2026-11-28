@@ -17,6 +17,7 @@ pub struct EdgeMetrics {
     pub prefetch_bytes_total: AtomicU64,
     pub hot_warm_runs: AtomicU64,
     pub hot_warm_items: AtomicU64,
+    pub subtitles_cleaned: AtomicU64,
     pub kafka_events_consumed: AtomicU64,
 }
 
@@ -178,6 +179,17 @@ impl EdgeMetrics {
             out,
             "media_edge_hot_warm_items_total {}",
             self.hot_warm_items.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP media_edge_subtitles_cleaned_total Text subtitle streams normalized to UTF-8 and cleaned on the fly."
+        );
+        let _ = writeln!(out, "# TYPE media_edge_subtitles_cleaned_total counter");
+        let _ = writeln!(
+            out,
+            "media_edge_subtitles_cleaned_total {}",
+            self.subtitles_cleaned.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(

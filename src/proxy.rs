@@ -2,6 +2,10 @@ use crate::cache::{CachedImage, ImageCache, MediaPathCache, ResolvedMedia};
 use crate::direct_play::{ProxyBody, resolve_direct_disk_path, serve_file_direct};
 use crate::metrics::EdgeMetrics;
 use crate::prefetch::Prefetcher;
+use crate::subtitles::{
+    MAX_CLEANABLE_SUBTITLE_BYTES, SubtitleFormat, clean_subtitle_text, decode_subtitle_bytes,
+    parse_text_subtitle_format,
+};
 use bytes::Bytes;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Uri};
@@ -479,12 +483,112 @@ pub async fn handle_request(
         return Ok(proxy_and_cache_image(req, &state, &client, cache_key).await);
     }
 
-    // 3. Transparent streaming proxy to Jellyfin for everything else
+    // 3. On-the-fly text subtitle cleaner (.srt / .vtt -> clean UTF-8 without ad spam)
+    if let Some(sub_fmt) = parse_text_subtitle_format(req.method(), req.uri().path()) {
+        return Ok(proxy_and_clean_subtitle(req, &state, &client, sub_fmt).await);
+    }
+
+    // 4. Transparent streaming proxy to Jellyfin for everything else
     state
         .metrics
         .proxied_requests
         .fetch_add(1, Ordering::Relaxed);
     Ok(proxy_http(req, &state, &client).await)
+}
+
+async fn proxy_and_clean_subtitle(
+    mut req: Request<Incoming>,
+    state: &EdgeState,
+    client: &HttpClient,
+    format: SubtitleFormat,
+) -> Response<ProxyBody> {
+    let pq = req
+        .uri()
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    let Ok(upstream_uri) = format!("http://{}{}", state.upstream_addr, pq).parse::<Uri>() else {
+        return text_response(StatusCode::BAD_REQUEST, "invalid uri\n".into());
+    };
+    *req.uri_mut() = upstream_uri;
+    strip_hop_by_hop(req.headers_mut(), false);
+    // Request uncompressed text from local Jellyfin so we can decode & clean cleanly.
+    req.headers_mut().remove(header::ACCEPT_ENCODING);
+
+    let upstream_resp = match client.request(req).await {
+        Ok(r) => r,
+        Err(err) => {
+            return text_response(StatusCode::BAD_GATEWAY, format!("upstream error: {err}\n"));
+        }
+    };
+
+    let (mut parts, body) = upstream_resp.into_parts();
+    strip_hop_by_hop(&mut parts.headers, false);
+
+    let is_uncompressed = !parts.headers.contains_key(header::CONTENT_ENCODING);
+    let content_len = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+
+    if parts.status == StatusCode::OK
+        && is_uncompressed
+        && content_len.is_none_or(|n| n <= MAX_CLEANABLE_SUBTITLE_BYTES)
+    {
+        if let Ok(collected) = body.collect().await {
+            let raw = collected.to_bytes();
+            if raw.len() <= MAX_CLEANABLE_SUBTITLE_BYTES && !raw.is_empty() {
+                let decoded = decode_subtitle_bytes(&raw);
+                let (cleaned, removed) = clean_subtitle_text(&decoded, format);
+                let out_bytes = Bytes::from(cleaned);
+                state
+                    .metrics
+                    .subtitles_cleaned
+                    .fetch_add(1, Ordering::Relaxed);
+                let ct = match format {
+                    SubtitleFormat::Srt => "application/x-subrip; charset=utf-8",
+                    SubtitleFormat::Vtt => "text/vtt; charset=utf-8",
+                };
+                parts
+                    .headers
+                    .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+                if let Ok(v) = HeaderValue::from_str(&out_bytes.len().to_string()) {
+                    parts.headers.insert(header::CONTENT_LENGTH, v);
+                }
+                parts.headers.remove(header::ETAG);
+                parts.headers.insert(
+                    "x-media-edge",
+                    HeaderValue::from_static(if removed > 0 {
+                        "srt-cleaned"
+                    } else {
+                        "srt-utf8"
+                    }),
+                );
+                if let Ok(v) = HeaderValue::from_str(&removed.to_string()) {
+                    parts.headers.insert("x-media-edge-ads-removed", v);
+                }
+                return Response::from_parts(
+                    parts,
+                    Full::new(out_bytes).map_err(|never| match never {}).boxed(),
+                );
+            }
+            return Response::from_parts(
+                parts,
+                Full::new(raw).map_err(|never| match never {}).boxed(),
+            );
+        }
+        return text_response(
+            StatusCode::BAD_GATEWAY,
+            "failed reading subtitle body\n".into(),
+        );
+    }
+
+    Response::from_parts(
+        parts,
+        body.map_err(|e| std::io::Error::other(e.to_string()))
+            .boxed(),
+    )
 }
 
 async fn proxy_and_cache_image(

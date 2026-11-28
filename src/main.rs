@@ -3,6 +3,7 @@ mod direct_play;
 mod metrics;
 mod prefetch;
 mod proxy;
+mod subtitles;
 
 use crate::cache::{ImageCache, MediaPathCache};
 use crate::metrics::EdgeMetrics;
